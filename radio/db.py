@@ -81,6 +81,52 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_episodes_air_utc
 
 CREATE INDEX IF NOT EXISTS ix_episodes_air_utc_range
     ON episodes(air_utc);
+
+-- ------------------------------------------------------------------------
+-- Shift handovers (交班).  A handover opens with a UTC half-open window and
+-- snapshots the episodes that were planned to air inside it.  Actual
+-- broadcast instants are logged against the handover that owns the episode;
+-- ownership is sticky across later reschedules and shift boundaries.
+-- ------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS handovers (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_utc   TEXT NOT NULL,          -- inclusive
+    end_utc     TEXT NOT NULL,          -- exclusive
+    status      TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+    opened_at   TEXT NOT NULL,
+    closed_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS handover_items (
+    handover_id          INTEGER NOT NULL REFERENCES handovers(id) ON DELETE CASCADE,
+    show_id              INTEGER NOT NULL REFERENCES shows(id),
+    episode_no           INTEGER NOT NULL CHECK (episode_no >= 1),
+    planned_air_utc      TEXT NOT NULL,       -- snapshot from the schedule at open
+    status_at_open       TEXT NOT NULL,       -- scheduled / rescheduled / ...
+    original_handover_id INTEGER REFERENCES handovers(id),
+                          -- non-NULL: another open sheet already owns the episode
+    final_actual_air_utc  TEXT,               -- frozen at close (may be NULL)
+    final_actual_handover_id INTEGER REFERENCES handovers(id),
+                          -- sheet the actual time was booked on, if any
+    PRIMARY KEY (handover_id, show_id, episode_no)
+);
+
+CREATE INDEX IF NOT EXISTS ix_handover_items_owner
+    ON handover_items(original_handover_id);
+
+-- At most one actual-broadcast record per episode, on the owning sheet.
+CREATE TABLE IF NOT EXISTS broadcast_log (
+    show_id         INTEGER NOT NULL REFERENCES shows(id),
+    episode_no      INTEGER NOT NULL CHECK (episode_no >= 1),
+    handover_id     INTEGER NOT NULL REFERENCES handovers(id),
+    actual_air_utc  TEXT NOT NULL,
+    registered_at   TEXT NOT NULL,
+    PRIMARY KEY (show_id, episode_no)
+);
+
+CREATE INDEX IF NOT EXISTS ix_broadcast_log_handover
+    ON broadcast_log(handover_id);
 """
 
 

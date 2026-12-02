@@ -8,12 +8,30 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from . import db
 from .db import CollisionError, connect, rebuild_episodes, write_tx
+from .handover import (
+    HandoverError as HandoverDomainError,
+    close_handover,
+    closed_result,
+    get_handover,
+    list_entries,
+    list_handovers,
+    open_handover,
+    register_broadcast,
+)
 from .schemas import (
+    BroadcastOut,
+    BroadcastRegister,
     EpisodeOut,
+    HandoverCloseOut,
+    HandoverDetailOut,
+    HandoverItemOut,
+    HandoverOpen,
+    HandoverOut,
+    MissingItemOut,
     OverrideUpsert,
     ScheduleRow,
     ShowCreate,
@@ -56,6 +74,15 @@ def get_conn() -> sqlite3.Connection:
         yield conn
     finally:
         conn.close()
+
+
+@app.exception_handler(HandoverDomainError)
+async def _handover_error_handler(request, exc: HandoverDomainError):
+    """Map handover domain errors (404/409/…) to HTTP responses."""
+    headers = ({"X-Handover-Id": str(exc.owner_id)}
+               if exc.owner_id is not None else None)
+    return JSONResponse(status_code=exc.status_code,
+                        content={"detail": exc.detail}, headers=headers)
 
 
 # --------------------------------------------------------------------------- #
@@ -266,6 +293,92 @@ def get_schedule(
 
 
 # --------------------------------------------------------------------------- #
+# Shift handovers (交班)
+# --------------------------------------------------------------------------- #
+
+@app.post("/handovers", response_model=HandoverDetailOut, status_code=201,
+          tags=["handover"])
+def open_shift(payload: HandoverOpen,
+               conn: sqlite3.Connection = Depends(get_conn)) -> HandoverDetailOut:
+    """Open a shift over ``[start_utc, end_utc)`` and snapshot the schedule.
+
+    The opening list is taken from the committed schedule currently being
+    served; later reschedules or cancellations do not rewrite it.  If another
+    open sheet already owns an episode, the new line shows that sheet number in
+    ``original_handover_id`` and the actual air time stays on the original sheet.
+    """
+    handover_id = open_handover(conn, payload.start_utc, payload.end_utc)
+    return _handover_detail(conn, handover_id)
+
+
+@app.get("/handovers", response_model=list[HandoverOut], tags=["handover"])
+def list_shift_handovers(
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> list[HandoverOut]:
+    return [_handover_out(row) for row in list_handovers(conn)]
+
+
+@app.get("/handovers/{handover_id}", response_model=HandoverDetailOut,
+         tags=["handover"])
+def get_shift_handover(handover_id: int,
+                       conn: sqlite3.Connection = Depends(get_conn)
+                       ) -> HandoverDetailOut:
+    """Opening list plus actual air times (frozen once closed)."""
+    return _handover_detail(conn, handover_id)
+
+
+@app.post("/handovers/{handover_id}/broadcasts", response_model=BroadcastOut,
+          status_code=201, tags=["handover"])
+def register_shift_broadcast(handover_id: int, payload: BroadcastRegister,
+                             conn: sqlite3.Connection = Depends(get_conn)
+                             ) -> BroadcastOut:
+    """Register the actual UTC start instant for a listed episode.
+
+    Cross-shift broadcasts are booked on the sheet that owns the episode; the
+    response's ``handover_id`` tells the operator which sheet the record
+    actually landed on.  Aiming a registration at a closed sheet returns 409
+    with the owning open sheet in the ``X-Handover-Id`` header, if any.
+    """
+    booked_on = register_broadcast(
+        conn, handover_id, payload.show_id, payload.episode_no,
+        to_iso_z(payload.actual_air_utc),
+    )
+
+    row = conn.execute(
+        "SELECT b.handover_id, b.show_id, s.name AS show_name, b.episode_no, "
+        "       b.actual_air_utc, b.registered_at "
+        "FROM broadcast_log b JOIN shows s ON s.id = b.show_id "
+        "WHERE b.show_id = ? AND b.episode_no = ?",
+        (payload.show_id, payload.episode_no),
+    ).fetchone()
+    assert row is not None and row["handover_id"] == booked_on
+    return BroadcastOut(**_with_utc(row))
+
+
+@app.post("/handovers/{handover_id}/close", response_model=HandoverCloseOut,
+          tags=["handover"])
+def close_shift_handover(handover_id: int,
+                         conn: sqlite3.Connection = Depends(get_conn)
+                         ) -> HandoverCloseOut:
+    """Close the shift, freezing the roster and reporting missing episodes.
+
+    Only registrations committed before this close appear in the result;
+    registrations racing the close are serialised by SQLite, and one arriving
+    after the freeze is rejected with ``409``.
+    """
+    return _close_out(close_handover(conn, handover_id))
+
+
+@app.get("/handovers/{handover_id}/result", response_model=HandoverCloseOut,
+         tags=["handover"])
+def get_shift_result(handover_id: int,
+                     conn: sqlite3.Connection = Depends(get_conn)
+                     ) -> HandoverCloseOut:
+    """Look up a closed handover's result by its number."""
+    return _close_out(closed_result(conn, handover_id))
+
+
+# --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
 
@@ -286,10 +399,55 @@ def _ensure_show(conn: sqlite3.Connection, show_id: int):
     )
 
 
-def _with_utc(row: sqlite3.Row) -> dict[str, Any]:
+def _close_out(result) -> HandoverCloseOut:
+    return HandoverCloseOut(
+        id=result.handover_id,
+        status=result.status,
+        start_utc=parse_iso_utc(result.start_utc),
+        end_utc=parse_iso_utc(result.end_utc),
+        opened_at=parse_iso_utc(result.opened_at),
+        closed_at=parse_iso_utc(result.closed_at),
+        entries=[_item_out(e) for e in result.entries],
+        missing=[MissingItemOut(**_with_utc(m)) for m in result.missing],
+    )
+
+
+def _handover_out(row: sqlite3.Row) -> HandoverOut:
+    data = _with_utc(dict(row))
+    return HandoverOut(**data)
+
+
+def _handover_detail(conn: sqlite3.Connection, handover_id: int) -> HandoverDetailOut:
+    handover = get_handover(conn, handover_id)
+    entries = list_entries(conn, handover_id,
+                           frozen=handover["status"] == "closed")
+    return HandoverDetailOut(
+        **_with_utc(dict(handover)),
+        items=[_item_out(e) for e in entries],
+    )
+
+
+def _item_out(entry: dict[str, Any]) -> HandoverItemOut:
+    data = _with_utc(entry)
+    return HandoverItemOut(
+        show_id=data["show_id"],
+        show_name=data["show_name"],
+        episode_no=data["episode_no"],
+        planned_air_utc=data["planned_air_utc"],
+        status_at_open=data["status_at_open"],
+        original_handover_id=data.get("original_handover_id"),
+        actual_air_utc=data.get("actual_air_utc"),
+        actual_handover_id=data.get("actual_handover_id"),
+    )
+
+
+def _with_utc(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     data = dict(row)
-    if data.get("air_utc"):
-        data["air_utc"] = parse_iso_utc(data["air_utc"])
+    for key in ("air_utc", "actual_air_utc", "planned_air_utc",
+                "start_utc", "end_utc", "opened_at", "closed_at",
+                "registered_at"):
+        if data.get(key):
+            data[key] = parse_iso_utc(data[key])
     return data
 
 
